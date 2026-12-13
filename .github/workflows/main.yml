@@ -40,9 +40,20 @@ jobs:
         run: |
           MODEL="${{ inputs.model || 'SM-A045F' }}"
           REGION="${{ inputs.region || 'ACR' }}"
-          mkdir -p /tmp/fw_raw /tmp/fw_extracted /tmp/super_parts INPUT_IMAGES EXTRACTED_IMAGES REPACKED_IMAGES
+          WORK_ROOT="$(pwd)"
+          mkdir -p /tmp/fw_raw /tmp/fw_extracted /tmp/super_parts \
+            "$WORK_ROOT/INPUT_IMAGES" "$WORK_ROOT/EXTRACTED_IMAGES" "$WORK_ROOT/REPACKED_IMAGES"
+
           samloader check-update -m "$MODEL" -r "$REGION"
-          samloader download -m "$MODEL" -r "$REGION" -O /tmp/fw_raw
+          samloader download --help || true
+
+          (
+            cd /tmp/fw_raw
+            samloader download -m "$MODEL" -r "$REGION"
+          )
+
+          mv -f "$WORK_ROOT"/*.zip "$WORK_ROOT"/*.enc4 "$WORK_ROOT"/*.enc2 "$WORK_ROOT"/*.tar* /tmp/fw_raw/ 2>/dev/null || true
+          ls -lh /tmp/fw_raw/
 
       - name: Unpack firmware archives, lz4, and super.img
         run: |
@@ -80,6 +91,8 @@ jobs:
             cp "$p" "INPUT_IMAGES/$(basename "$p")"
           done
 
+          ls -lh INPUT_IMAGES/ || true
+
       - name: Convert filesystem images to EXT4 and keep boot/vbmeta intact
         run: |
           for img in INPUT_IMAGES/*; do
@@ -89,6 +102,7 @@ jobs:
 
             case "$name" in
               boot.img|recovery.img|vendor_boot.img|dtbo.img|vbmeta*.img|modem.bin|param.bin|up_param.bin)
+                echo "Skipping raw/boot image (copying as-is): $name"
                 cp "$img" "REPACKED_IMAGES/$name"
                 continue
                 ;;
@@ -100,6 +114,8 @@ jobs:
             mkdir -p "$src_dir"
 
             fs_type=$(blkid -o value -s TYPE "$img" 2>/dev/null || true)
+            echo "Converting $name (detected: ${fs_type:-raw}) -> EXT4"
+
             if [ "$fs_type" = "ext4" ] && command -v debugfs >/dev/null 2>&1; then
               debugfs -R "rdump / $src_dir" "$img" >/dev/null 2>&1 || true
             elif [ "$fs_type" = "erofs" ] && command -v fsck.erofs >/dev/null 2>&1; then
@@ -120,7 +136,11 @@ jobs:
               truncate -s "$out_bytes" "$ext4_img"
               mkfs.ext4 -F -L "$part_name" "$ext4_img" >/dev/null
             fi
+
+            echo "Done: $ext4_img"
           done
+
+          ls -lh REPACKED_IMAGES/ || true
 
       - name: Upload files to Gofile.io
         run: |
