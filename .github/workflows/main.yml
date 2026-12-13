@@ -1,4 +1,4 @@
-name: Fetch SM-A045F Firmware, Convert to EXT4 and Upload to Gofile
+name: Fetch SM-A045F Firmware, Convert super to EXT4 and Upload to Gofile
 
 on:
   workflow_dispatch:
@@ -13,13 +13,13 @@ on:
         default: "ACR"
 
 jobs:
-  convert-and-upload:
+  convert-super-and-upload:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Android_Image_Tools
         uses: actions/checkout@v4
 
-      - name: Install dependencies and Rust
+      - name: Install dependencies, lpmake, and Rust
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -27,11 +27,12 @@ jobs:
             e2fsprogs f2fs-tools erofs-utils android-sdk-libsparse-utils mkbootimg \
             unzip p7zip-full lz4 file util-linux curl jq python3 git build-essential
 
-          if ! command -v lpunpack >/dev/null 2>&1; then
+          if ! command -v lpunpack >/dev/null 2>&1 || ! command -v lpmake >/dev/null 2>&1; then
             git clone --depth=1 https://github.com/unixbhaskar/lpunpack_and_lpmake.git /tmp/lp_src || true
             if [ -d /tmp/lp_src ]; then
               make -C /tmp/lp_src || true
               find /tmp/lp_src -type f -executable -name "lpunpack" -exec cp {} /usr/local/bin/lpunpack \; || true
+              find /tmp/lp_src -type f -executable -name "lpmake" -exec cp {} /usr/local/bin/lpmake \; || true
               rm -rf /tmp/lp_src
             fi
           fi
@@ -50,7 +51,7 @@ jobs:
         run: |
           MODEL="${{ inputs.model || 'SM-A045F' }}"
           REGION="${{ inputs.region || 'ACR' }}"
-          mkdir -p /tmp/fw_raw /tmp/fw_extracted /tmp/super_parts \
+          mkdir -p /tmp/fw_raw /tmp/fw_extracted /tmp/super_parts /tmp/super_ext4 \
             INPUT_IMAGES EXTRACTED_IMAGES REPACKED_IMAGES
 
           samloader check-update -m "$MODEL" -r "$REGION"
@@ -59,7 +60,7 @@ jobs:
           echo "=== /tmp/fw_raw contents ==="
           find /tmp/fw_raw -maxdepth 4 -ls
 
-      - name: Unpack firmware archives, lz4, and super.img
+      - name: Unpack firmware, delete recovery.img, and convert super partitions to EXT4
         run: |
           find /tmp/fw_raw -type f -name "*.zip" | while read -r z; do
             unzip -q -o "$z" -d /tmp/fw_extracted/ || true
@@ -76,123 +77,112 @@ jobs:
             rm -f "$l"
           done
 
+          # حذف recovery.img أينما وُجد
+          find /tmp/fw_raw /tmp/fw_extracted INPUT_IMAGES EXTRACTED_IMAGES REPACKED_IMAGES -iname "*recovery*" -exec rm -rf {} + 2>/dev/null || true
+
+          echo "=== Super files found ==="
           find /tmp/fw_extracted -type f -iname "*super*" -ls || true
 
-          find /tmp/fw_extracted -type f \( -name "super.img" -o -name "super.img.ext4" \) | while read -r s; do
-            raw_s="/tmp/fw_extracted/super_raw.img"
+          rm -rf REPACKED_IMAGES/*
+          super_raw_tmp="/tmp/fw_extracted/super_raw_input.img"
+          orig_super_bytes=0
+
+          find /tmp/fw_extracted -type f \( -name "super.img" -o -name "super.img.ext4" -o -iname "*super*.img" \) | while read -r s; do
             if file "$s" | grep -qi "Android sparse image"; then
-              simg2img "$s" "$raw_s"
+              simg2img "$s" "$super_raw_tmp"
             else
-              cp "$s" "$raw_s"
+              cp "$s" "$super_raw_tmp"
             fi
+            orig_super_bytes=$(stat -c%s "$super_raw_tmp")
 
             if command -v lpunpack >/dev/null 2>&1; then
-              lpunpack "$raw_s" /tmp/super_parts/ || true
-            else
-              python3 scripts/unpack_lp.py "$raw_s" /tmp/super_parts || true
+              lpunpack "$super_raw_tmp" /tmp/super_parts/ || true
+            elif [ -f scripts/unpack_lp.py ]; then
+              python3 scripts/unpack_lp.py "$super_raw_tmp" /tmp/super_parts || true
             fi
-            rm -f "$s" "$raw_s"
+            rm -f "$s"
           done
 
-          find /tmp/super_parts -type f | while read -r p; do
-            b=$(basename "$p")
-            case "$b" in
-              *.img) cp "$p" "INPUT_IMAGES/$b" ;;
-              *) cp "$p" "INPUT_IMAGES/${b}.img" ;;
-            esac
-            rm -f "$p"
-          done
+          echo "=== /tmp/super_parts before EXT4 conversion ==="
+          ls -lh /tmp/super_parts/ || true
 
-          find /tmp/fw_extracted -type f \( -name "*.img" -o -name "*.img.ext4" \) ! -name "super.img*" | while read -r img; do
-            base=$(basename "$img")
-            base="${base%.ext4}"
-            raw_path="/tmp/fw_extracted/${base}.raw"
-            if file "$img" | grep -qi "Android sparse image"; then
-              simg2img "$img" "$raw_path"
-              mv "$raw_path" "INPUT_IMAGES/$base"
-            else
-              cp "$img" "INPUT_IMAGES/$base"
-            fi
-            rm -f "$img"
-          done
-
-          rm -f INPUT_IMAGES/recovery.img
-
-          echo "=== INPUT_IMAGES contents ==="
-          ls -lh INPUT_IMAGES/ || true
-
-      - name: Convert filesystem images to EXT4 and keep raw/boot/vbmeta intact
-        run: |
           shopt -s nullglob
-          imgs=(INPUT_IMAGES/*)
-          echo "Found ${#imgs[@]} image(s) in INPUT_IMAGES"
-
-          for img in "${imgs[@]}"; do
-            [ -f "$img" ] || continue
-            name=$(basename "$img")
-            part_name="${name%.img}"
-
-            if [ "$name" = "recovery.img" ]; then
-              echo "Deleting recovery.img: $name"
-              rm -f "$img"
-              continue
-            fi
-
-            case "$name" in
-              boot.img|vendor_boot.img|dtbo.img|vbmeta*.img|modem.bin|param.bin|up_param.bin|\
-              preloader.img|scp-verified.img|spmfw-verified.img|sspm-verified.img|tee-verified.img|\
-              tzar.img|lk-verified.img|md1img.img|efuse.img|lp_part_*.img)
-                echo "Copying raw/firmware image as-is: $name"
-                cp "$img" "REPACKED_IMAGES/$name"
-                rm -f "$img"
-                continue
-                ;;
-            esac
-
-            src_dir="/tmp/src_${part_name}"
-            ext4_img="REPACKED_IMAGES/${part_name}.img"
+          parts=(/tmp/super_parts/*)
+          for p in "${parts[@]}"; do
+            [ -f "$p" ] || continue
+            b=$(basename "$p")
+            part_name="${b%.img}"
+            src_dir="/tmp/src_lp_${part_name}"
+            ext4_part="/tmp/super_ext4/${part_name}.img"
             rm -rf "$src_dir"
             mkdir -p "$src_dir"
 
-            fs_type=$(blkid -o value -s TYPE "$img" 2>/dev/null || true)
-            echo "Converting $name (detected: ${fs_type:-raw}) -> EXT4"
+            fs_type=$(blkid -o value -s TYPE "$p" 2>/dev/null || true)
+            echo "Converting LP partition $b (detected: ${fs_type:-raw}) -> EXT4"
 
             if [ "$fs_type" = "ext4" ] && command -v debugfs >/dev/null 2>&1; then
-              debugfs -R "rdump / $src_dir" "$img" >/dev/null 2>&1 || true
+              debugfs -R "rdump / $src_dir" "$p" >/dev/null 2>&1 || true
             elif [ "$fs_type" = "erofs" ] && command -v fsck.erofs >/dev/null 2>&1; then
-              fsck.erofs --extract="$src_dir" "$img" >/dev/null 2>&1 || true
+              fsck.erofs --extract="$src_dir" "$p" >/dev/null 2>&1 || true
             elif [ "$fs_type" = "f2fs" ] && command -v fsck.f2fs >/dev/null 2>&1; then
-              fsck.f2fs -f "$img" >/dev/null 2>&1 || true
+              fsck.f2fs -f "$p" >/dev/null 2>&1 || true
             fi
 
             if [ -d "$src_dir" ] && [ "$(ls -A "$src_dir" 2>/dev/null)" ]; then
               data_bytes=$(du -sb "$src_dir" | awk '{print $1}')
               target_bytes=$(( data_bytes * 125 / 100 + 33554432 ))
               [ "$target_bytes" -lt 16777216 ] && target_bytes=16777216
-              truncate -s "$target_bytes" "$ext4_img"
-              mkfs.ext4 -F -L "$part_name" -d "$src_dir" "$ext4_img" >/dev/null
+              truncate -s "$target_bytes" "$ext4_part"
+              mkfs.ext4 -F -L "$part_name" -d "$src_dir" "$ext4_part" >/dev/null
             else
-              in_bytes=$(stat -c%s "$img")
+              in_bytes=$(stat -c%s "$p")
               [ "$in_bytes" -gt 1073741824 ] && in_bytes=1073741824
               [ "$in_bytes" -lt 16777216 ] && in_bytes=16777216
-              truncate -s "$in_bytes" "$ext4_img"
-              mkfs.ext4 -F -L "$part_name" "$ext4_img" >/dev/null
+              truncate -s "$in_bytes" "$ext4_part"
+              mkfs.ext4 -F -L "$part_name" "$ext4_part" >/dev/null
             fi
 
-            rm -rf "$src_dir" "$img"
-            echo "Done: $ext4_img"
+            rm -rf "$src_dir" "$p"
           done
 
-          rm -f REPACKED_IMAGES/recovery.img
-          echo "=== REPACKED_IMAGES contents ==="
+          echo "=== /tmp/super_ext4 partitions ==="
+          ls -lh /tmp/super_ext4/ || true
+
+          ext4_parts=(/tmp/super_ext4/*.img)
+          if [ ${#ext4_parts[@]} -gt 0 ] && command -v lpmake >/dev/null 2>&1; then
+            total_part_bytes=0
+            part_args=()
+            for ep in "${ext4_parts[@]}"; do
+              pname=$(basename "$ep" .img)
+              psize=$(stat -c%s "$ep")
+              total_part_bytes=$(( total_part_bytes + psize ))
+              part_args+=(--partition "${pname}:readonly:${psize}:main" --image "${pname}:${ep}")
+            done
+            super_size=$(( total_part_bytes + 67108864 ))
+            [ "$orig_super_bytes" -gt "$super_size" ] && super_size="$orig_super_bytes"
+
+            lpmake \
+              --metadata-size 65536 \
+              --super-name super \
+              --metadata-slots 2 \
+              --device "super:${super_size}" \
+              --group "main:${super_size}" \
+              "${part_args[@]}" \
+              --output "REPACKED_IMAGES/super.img" || true
+          fi
+
+          if [ ! -f "REPACKED_IMAGES/super.img" ] && [ -f "$super_raw_tmp" ]; then
+            cp "$super_raw_tmp" "REPACKED_IMAGES/super.img"
+          fi
+
+          rm -f "$super_raw_tmp"
+          echo "=== REPACKED_IMAGES contents (super only) ==="
           ls -lh REPACKED_IMAGES/ || true
 
-      - name: Upload files to Gofile.io
+      - name: Upload super.img to Gofile.io
         run: |
-          shopt -s nullglob
-          files=(REPACKED_IMAGES/*)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "No files found in REPACKED_IMAGES to upload."
+          if [ ! -f "REPACKED_IMAGES/super.img" ]; then
+            echo "super.img not found in REPACKED_IMAGES to upload."
             exit 0
           fi
 
@@ -204,14 +194,13 @@ jobs:
           fi
           echo "Using Gofile server: $SERVER"
 
-          for f in "${files[@]}"; do
-            echo "Uploading $(basename "$f") to Gofile..."
-            resp=$(curl -s --max-time 180 -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile" || true)
-            status=$(printf '%s' "$resp" | jq -r '.status // empty' 2>/dev/null || true)
-            dl_page=$(printf '%s' "$resp" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)
-            if [ "$status" = "ok" ] && [ -n "$dl_page" ]; then
-              echo "Uploaded $(basename "$f") -> $dl_page"
-            else
-              echo "Upload response for $(basename "$f"): $(printf '%s' "$resp" | head -c 300)"
-            fi
-          done
+          f="REPACKED_IMAGES/super.img"
+          echo "Uploading $(basename "$f") to Gofile..."
+          resp=$(curl -s --max-time 300 -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile" || true)
+          status=$(printf '%s' "$resp" | jq -r '.status // empty' 2>/dev/null || true)
+          dl_page=$(printf '%s' "$resp" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)
+          if [ "$status" = "ok" ] && [ -n "$dl_page" ]; then
+            echo "Uploaded $(basename "$f") -> $dl_page"
+          else
+            echo "Upload response for $(basename "$f"): $(printf '%s' "$resp" | head -c 300)"
+          fi
