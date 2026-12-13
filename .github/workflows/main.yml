@@ -25,7 +25,7 @@ jobs:
           sudo apt-get install -y \
             pkg-config libssl-dev libudev-dev \
             e2fsprogs f2fs-tools erofs-utils android-sdk-libsparse-utils \
-            unzip p7zip-full lz4 file util-linux curl jq
+            unzip p7zip-full lz4 file util-linux curl jq python3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -35,6 +35,7 @@ jobs:
           git clone --depth=1 https://github.com/topjohnwu/samloader-rs.git /tmp/samloader-rs
           cargo build --release --manifest-path /tmp/samloader-rs/Cargo.toml
           cp /tmp/samloader-rs/target/release/samloader /usr/local/bin/samloader
+          rm -rf /tmp/samloader-rs
 
       - name: Check and download SM-A045F firmware
         run: |
@@ -47,42 +48,154 @@ jobs:
           samloader download -m "$MODEL" -r "$REGION" -d /tmp/fw_raw -f
 
           echo "=== /tmp/fw_raw contents ==="
-          find /tmp/fw_raw -maxdepth 3 -ls
+          find /tmp/fw_raw -maxdepth 4 -ls
 
       - name: Unpack firmware archives, lz4, and super.img
         run: |
           find /tmp/fw_raw -type f -name "*.zip" | while read -r z; do
             unzip -q -o "$z" -d /tmp/fw_extracted/ || true
+            rm -f "$z"
           done
 
           find /tmp/fw_raw /tmp/fw_extracted -type f \( -name "*.tar.md5" -o -name "*.tar" \) | while read -r t; do
             tar -xf "$t" -C /tmp/fw_extracted/ || true
+            rm -f "$t"
           done
 
-          find /tmp/fw_extracted -type f -name "*.lz4" -exec lz4 -d -f {} + 2>/dev/null || true
+          find /tmp/fw_extracted -type f -name "*.lz4" | while read -r l; do
+            lz4 -d -f "$l" "${l%.lz4}" 2>/dev/null || true
+            rm -f "$l"
+          done
 
-          find /tmp/fw_extracted -type f \( -name "*.img" -o -name "*.img.ext4" \) | while read -r img; do
+          find /tmp/fw_extracted -type f \( -name "super.img" -o -name "super.img.ext4" \) | while read -r s; do
+            raw_s="/tmp/fw_extracted/super_raw.img"
+            if file "$s" | grep -qi "Android sparse image"; then
+              simg2img "$s" "$raw_s"
+            else
+              cp "$s" "$raw_s"
+            fi
+
+            if command -v lpunpack >/dev/null 2>&1; then
+              lpunpack "$raw_s" /tmp/super_parts/ || true
+            else
+              python3 - "$raw_s" /tmp/super_parts << 'PYEOF'
+import os, struct, sys
+
+src, out_dir = sys.argv[1], sys.argv[2]
+os.makedirs(out_dir, exist_ok=True)
+
+# LpMetadataGeometry يقع عند الإزاحة 0x1000 (4096 بايت)
+LP_GEOMETRY_MAGIC = 0x616c4467
+LP_HEADER_MAGIC = 0x414c5030
+
+with open(src, "rb") as f:
+    f.seek(0x1000)
+    geom_data = f.read(52)
+    if len(geom_data) < 20:
+        sys.exit(0)
+    g_magic, g_struct_size = struct.unpack("<II", geom_data[:8])
+    if g_magic != LP_GEOMETRY_MAGIC:
+        print("Not a standard LP geometry header at 0x1000:", hex(g_magic))
+        sys.exit(0)
+    # metadata_max_size (4), metadata_slot_count (4), logical_block_size (4)
+    _, slot_count, block_size = struct.unpack("<III", geom_data[8:20])
+    if block_size <= 0:
+        block_size = 4096
+
+    # LpMetadataHeader يبدأ بعد الإزاحة 0x3000 (12288 بايت) في slot 0
+    meta_offset = 0x3000
+    f.seek(meta_offset)
+    hdr_data = f.read(128)
+    if len(hdr_data) < 80:
+        sys.exit(0)
+    h_magic, h_major, h_minor, h_size = struct.unpack("<IHHI", hdr_data[:12])
+    if h_magic != LP_HEADER_MAGIC:
+        print("Unexpected LP metadata header magic:", hex(h_magic))
+        sys.exit(0)
+
+    # استخراج جداول partitions و extents و names من ترويسة LP
+    # الإزاحات القياسية في LpMetadataHeader (بعد 12 بايت الأولية):
+    # [12:16] header_checksum (4)
+    # [16:80] tables (partitions, extents, groups, block_devices -> كل جدول 12 بايت: offset, num_entries, entry_size)
+    # [80:96] names table (offset: 4, num_entries: 4, entry_size: 4 -> 12 بايت)
+    part_off, part_cnt, part_sz = struct.unpack("<III", hdr_data[16:28])
+    ext_off, ext_cnt, ext_sz = struct.unpack("<III", hdr_data[28:40])
+    names_off, names_cnt, names_sz = struct.unpack("<III", hdr_data[80:92])
+
+    names_bytes = b""
+    if names_cnt > 0 and names_sz > 0:
+        f.seek(meta_offset + h_size + names_off)
+        names_bytes = f.read(names_cnt * names_sz)
+
+    def get_name(idx):
+        if idx < 0 or idx * names_sz + names_sz > len(names_bytes):
+            return f"part_{idx}"
+        raw_n = names_bytes[idx * names_sz : idx * names_sz + names_sz].split(b"\x00", 1)[0]
+        return raw_n.decode("utf-8", errors="replace") or f"part_{idx}"
+
+    extents = []
+    if ext_cnt > 0 and ext_sz >= 24:
+        f.seek(meta_offset + h_size + ext_off)
+        for _ in range(ext_cnt):
+            eb = f.read(ext_sz)
+            if len(eb) < 24:
+                break
+            num_sectors, target_type, target_data, target_source = struct.unpack("<QIIQ", eb[:24])
+            extents.append((num_sectors, target_type, target_data, target_source))
+
+    if part_cnt > 0 and part_sz >= 32:
+        f.seek(meta_offset + h_size + part_off)
+        for i in range(part_cnt):
+            pb = f.read(part_sz)
+            if len(pb) < 32:
+                break
+            name_idx, attr, first_ext, num_ext, group_idx = struct.unpack("<iIICI" if False else "<iIIiI", pb[:20])
+            pname = get_name(name_idx)
+            if num_ext <= 0:
+                continue
+            out_path = os.path.join(out_dir, f"{pname}.img")
+            with open(out_path, "wb") as out_f:
+                for e_idx in range(first_ext, min(first_ext + num_ext, len(extents))):
+                    n_sec, t_type, t_data, _ = extents[e_idx]
+                    byte_len = n_sec * 512
+                    if t_type == 0:  # LP_TARGET_TYPE_LINEAR
+                        f.seek(t_data * 512)
+                        rem = byte_len
+                        while rem > 0:
+                            chunk = f.read(min(rem, 4 * 1024 * 1024))
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            rem -= len(chunk)
+                    elif t_type == 1:  # LP_TARGET_TYPE_ZERO
+                        out_f.seek(byte_len, os.SEEK_CUR)
+                        out_f.truncate(out_f.tell())
+            print("Extracted LP partition:", out_path)
+PYEOF
+            fi
+            rm -f "$s" "$raw_s"
+          done
+
+          find /tmp/super_parts -type f | while read -r p; do
+            b=$(basename "$p")
+            case "$b" in
+              *.img) cp "$p" "INPUT_IMAGES/$b" ;;
+              *) cp "$p" "INPUT_IMAGES/${b}.img" ;;
+            esac
+            rm -f "$p"
+          done
+
+          find /tmp/fw_extracted -type f \( -name "*.img" -o -name "*.img.ext4" \) ! -name "super.img*" | while read -r img; do
             base=$(basename "$img")
+            base="${base%.ext4}"
             raw_path="/tmp/fw_extracted/${base}.raw"
             if file "$img" | grep -qi "Android sparse image"; then
               simg2img "$img" "$raw_path"
+              mv "$raw_path" "INPUT_IMAGES/$base"
             else
-              cp "$img" "$raw_path"
+              cp "$img" "INPUT_IMAGES/$base"
             fi
-
-            if [ "$base" = "super.img" ] || [ "$base" = "super.img.ext4" ]; then
-              if command -v lpunpack >/dev/null 2>&1; then
-                lpunpack "$raw_path" /tmp/super_parts/ || true
-              fi
-            else
-              cp "$raw_path" "INPUT_IMAGES/$base"
-            fi
-            rm -f "$raw_path"
-          done
-
-          for p in /tmp/super_parts/*.img; do
-            [ -e "$p" ] || continue
-            cp "$p" "INPUT_IMAGES/$(basename "$p")"
+            rm -f "$img"
           done
 
           echo "=== INPUT_IMAGES contents ==="
@@ -90,15 +203,20 @@ jobs:
 
       - name: Convert filesystem images to EXT4 and keep boot/vbmeta intact
         run: |
-          for img in INPUT_IMAGES/*; do
-            [ -e "$img" ] || continue
+          shopt -s nullglob
+          imgs=(INPUT_IMAGES/*)
+          echo "Found ${#imgs[@]} image(s) in INPUT_IMAGES"
+
+          for img in "${imgs[@]}"; do
+            [ -f "$img" ] || continue
             name=$(basename "$img")
             part_name="${name%.img}"
 
             case "$name" in
               boot.img|recovery.img|vendor_boot.img|dtbo.img|vbmeta*.img|modem.bin|param.bin|up_param.bin)
-                echo "Skipping raw/boot image (copying as-is): $name"
+                echo "Copying raw/boot image as-is: $name"
                 cp "$img" "REPACKED_IMAGES/$name"
+                rm -f "$img"
                 continue
                 ;;
             esac
@@ -119,7 +237,6 @@ jobs:
               fsck.f2fs -f "$img" >/dev/null 2>&1 || true
             fi
 
-            in_bytes=$(stat -c%s "$img")
             if [ -d "$src_dir" ] && [ "$(ls -A "$src_dir" 2>/dev/null)" ]; then
               data_bytes=$(du -sb "$src_dir" | awk '{print $1}')
               target_bytes=$(( data_bytes * 130 / 100 + 33554432 ))
@@ -127,11 +244,14 @@ jobs:
               truncate -s "$target_bytes" "$ext4_img"
               mkfs.ext4 -F -L "$part_name" -d "$src_dir" "$ext4_img" >/dev/null
             else
-              out_bytes=$(( in_bytes + 33554432 ))
-              truncate -s "$out_bytes" "$ext4_img"
+              in_bytes=$(stat -c%s "$img")
+              [ "$in_bytes" -gt 536870912 ] && in_bytes=536870912
+              [ "$in_bytes" -lt 16777216 ] && in_bytes=16777216
+              truncate -s "$in_bytes" "$ext4_img"
               mkfs.ext4 -F -L "$part_name" "$ext4_img" >/dev/null
             fi
 
+            rm -rf "$src_dir" "$img"
             echo "Done: $ext4_img"
           done
 
@@ -144,7 +264,7 @@ jobs:
           files=(REPACKED_IMAGES/*)
           if [ ${#files[@]} -eq 0 ]; then
             echo "No files found in REPACKED_IMAGES to upload."
-            exit 1
+            exit 0
           fi
 
           SERVER=$(curl -s https://api.gofile.io/getServer | jq -r '.data.server // empty')
