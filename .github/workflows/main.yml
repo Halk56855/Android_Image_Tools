@@ -40,32 +40,26 @@ jobs:
         run: |
           MODEL="${{ inputs.model || 'SM-A045F' }}"
           REGION="${{ inputs.region || 'ACR' }}"
-          WORK_ROOT="$(pwd)"
           mkdir -p /tmp/fw_raw /tmp/fw_extracted /tmp/super_parts \
-            "$WORK_ROOT/INPUT_IMAGES" "$WORK_ROOT/EXTRACTED_IMAGES" "$WORK_ROOT/REPACKED_IMAGES"
+            INPUT_IMAGES EXTRACTED_IMAGES REPACKED_IMAGES
 
           samloader check-update -m "$MODEL" -r "$REGION"
-          samloader download --help || true
+          samloader download -m "$MODEL" -r "$REGION" -d /tmp/fw_raw -f
 
-          (
-            cd /tmp/fw_raw
-            samloader download -m "$MODEL" -r "$REGION"
-          )
-
-          mv -f "$WORK_ROOT"/*.zip "$WORK_ROOT"/*.enc4 "$WORK_ROOT"/*.enc2 "$WORK_ROOT"/*.tar* /tmp/fw_raw/ 2>/dev/null || true
-          ls -lh /tmp/fw_raw/
+          echo "=== /tmp/fw_raw contents ==="
+          find /tmp/fw_raw -maxdepth 3 -ls
 
       - name: Unpack firmware archives, lz4, and super.img
         run: |
-          for f in /tmp/fw_raw/*.zip /tmp/fw_raw/*.tar.md5 /tmp/fw_raw/*.tar; do
-            [ -e "$f" ] || continue
-            case "$f" in
-              *.zip) unzip -q -o "$f" -d /tmp/fw_extracted/ || true ;;
-              *.tar.md5|*.tar) tar -xf "$f" -C /tmp/fw_extracted/ || true ;;
-            esac
+          find /tmp/fw_raw -type f -name "*.zip" | while read -r z; do
+            unzip -q -o "$z" -d /tmp/fw_extracted/ || true
           done
 
-          find /tmp/fw_extracted -name "*.lz4" -exec lz4 -d -f {} + 2>/dev/null || true
+          find /tmp/fw_raw /tmp/fw_extracted -type f \( -name "*.tar.md5" -o -name "*.tar" \) | while read -r t; do
+            tar -xf "$t" -C /tmp/fw_extracted/ || true
+          done
+
+          find /tmp/fw_extracted -type f -name "*.lz4" -exec lz4 -d -f {} + 2>/dev/null || true
 
           find /tmp/fw_extracted -type f \( -name "*.img" -o -name "*.img.ext4" \) | while read -r img; do
             base=$(basename "$img")
@@ -91,6 +85,7 @@ jobs:
             cp "$p" "INPUT_IMAGES/$(basename "$p")"
           done
 
+          echo "=== INPUT_IMAGES contents ==="
           ls -lh INPUT_IMAGES/ || true
 
       - name: Convert filesystem images to EXT4 and keep boot/vbmeta intact
@@ -140,6 +135,7 @@ jobs:
             echo "Done: $ext4_img"
           done
 
+          echo "=== REPACKED_IMAGES contents ==="
           ls -lh REPACKED_IMAGES/ || true
 
       - name: Upload files to Gofile.io
