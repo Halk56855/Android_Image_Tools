@@ -78,13 +78,12 @@ jobs:
             if command -v lpunpack >/dev/null 2>&1; then
               lpunpack "$raw_s" /tmp/super_parts/ || true
             else
-              python3 - "$raw_s" /tmp/super_parts << 'PYEOF'
+              python3 -c '
 import os, struct, sys
 
 src, out_dir = sys.argv[1], sys.argv[2]
 os.makedirs(out_dir, exist_ok=True)
 
-# LpMetadataGeometry يقع عند الإزاحة 0x1000 (4096 بايت)
 LP_GEOMETRY_MAGIC = 0x616c4467
 LP_HEADER_MAGIC = 0x414c5030
 
@@ -97,27 +96,17 @@ with open(src, "rb") as f:
     if g_magic != LP_GEOMETRY_MAGIC:
         print("Not a standard LP geometry header at 0x1000:", hex(g_magic))
         sys.exit(0)
-    # metadata_max_size (4), metadata_slot_count (4), logical_block_size (4)
-    _, slot_count, block_size = struct.unpack("<III", geom_data[8:20])
-    if block_size <= 0:
-        block_size = 4096
 
-    # LpMetadataHeader يبدأ بعد الإزاحة 0x3000 (12288 بايت) في slot 0
     meta_offset = 0x3000
     f.seek(meta_offset)
     hdr_data = f.read(128)
-    if len(hdr_data) < 80:
+    if len(hdr_data) < 92:
         sys.exit(0)
     h_magic, h_major, h_minor, h_size = struct.unpack("<IHHI", hdr_data[:12])
     if h_magic != LP_HEADER_MAGIC:
         print("Unexpected LP metadata header magic:", hex(h_magic))
         sys.exit(0)
 
-    # استخراج جداول partitions و extents و names من ترويسة LP
-    # الإزاحات القياسية في LpMetadataHeader (بعد 12 بايت الأولية):
-    # [12:16] header_checksum (4)
-    # [16:80] tables (partitions, extents, groups, block_devices -> كل جدول 12 بايت: offset, num_entries, entry_size)
-    # [80:96] names table (offset: 4, num_entries: 4, entry_size: 4 -> 12 بايت)
     part_off, part_cnt, part_sz = struct.unpack("<III", hdr_data[16:28])
     ext_off, ext_cnt, ext_sz = struct.unpack("<III", hdr_data[28:40])
     names_off, names_cnt, names_sz = struct.unpack("<III", hdr_data[80:92])
@@ -143,13 +132,13 @@ with open(src, "rb") as f:
             num_sectors, target_type, target_data, target_source = struct.unpack("<QIIQ", eb[:24])
             extents.append((num_sectors, target_type, target_data, target_source))
 
-    if part_cnt > 0 and part_sz >= 32:
+    if part_cnt > 0 and part_sz >= 20:
         f.seek(meta_offset + h_size + part_off)
         for i in range(part_cnt):
             pb = f.read(part_sz)
-            if len(pb) < 32:
+            if len(pb) < 20:
                 break
-            name_idx, attr, first_ext, num_ext, group_idx = struct.unpack("<iIICI" if False else "<iIIiI", pb[:20])
+            name_idx, attr, first_ext, num_ext, group_idx = struct.unpack("<iIIiI", pb[:20])
             pname = get_name(name_idx)
             if num_ext <= 0:
                 continue
@@ -158,7 +147,7 @@ with open(src, "rb") as f:
                 for e_idx in range(first_ext, min(first_ext + num_ext, len(extents))):
                     n_sec, t_type, t_data, _ = extents[e_idx]
                     byte_len = n_sec * 512
-                    if t_type == 0:  # LP_TARGET_TYPE_LINEAR
+                    if t_type == 0:
                         f.seek(t_data * 512)
                         rem = byte_len
                         while rem > 0:
@@ -167,11 +156,11 @@ with open(src, "rb") as f:
                                 break
                             out_f.write(chunk)
                             rem -= len(chunk)
-                    elif t_type == 1:  # LP_TARGET_TYPE_ZERO
+                    elif t_type == 1:
                         out_f.seek(byte_len, os.SEEK_CUR)
                         out_f.truncate(out_f.tell())
             print("Extracted LP partition:", out_path)
-PYEOF
+' "$raw_s" /tmp/super_parts
             fi
             rm -f "$s" "$raw_s"
           done
