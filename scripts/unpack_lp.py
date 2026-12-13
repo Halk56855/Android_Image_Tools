@@ -20,7 +20,7 @@ def unpack_super(src: str, out_dir: str) -> None:
 
         meta_offset = 0x3000
         f.seek(meta_offset)
-        hdr_data = f.read(128)
+        hdr_data = f.read(160)
         if len(hdr_data) < 92:
             return
         h_magic, _, _, h_size = struct.unpack("<IHHI", hdr_data[:12])
@@ -33,18 +33,20 @@ def unpack_super(src: str, out_dir: str) -> None:
         names_off, names_cnt, names_sz = struct.unpack("<III", hdr_data[80:92])
 
         names_bytes = b""
-        if names_cnt > 0 and names_sz > 0:
+        if 0 < names_cnt < 512 and 0 < names_sz < 4096:
             f.seek(meta_offset + h_size + names_off)
             names_bytes = f.read(names_cnt * names_sz)
 
-        def get_name(idx: int) -> str:
-            if idx < 0 or idx * names_sz + names_sz > len(names_bytes):
-                return f"part_{idx}"
-            raw_n = names_bytes[idx * names_sz : idx * names_sz + names_sz].split(b"\x00", 1)[0]
-            return raw_n.decode("utf-8", errors="replace") or f"part_{idx}"
+        def get_name(idx: int, fallback_idx: int) -> str:
+            if idx >= 0 and names_sz > 0 and (idx + 1) * names_sz <= len(names_bytes):
+                raw_n = names_bytes[idx * names_sz : (idx + 1) * names_sz].split(b"\x00", 1)[0]
+                decoded = raw_n.decode("utf-8", errors="ignore").strip()
+                if decoded and all(32 <= ord(c) < 127 for c in decoded):
+                    return decoded
+            return f"lp_part_{fallback_idx}"
 
         extents = []
-        if ext_cnt > 0 and ext_sz >= 24:
+        if 0 < ext_cnt < 10000 and ext_sz >= 24:
             f.seek(meta_offset + h_size + ext_off)
             for _ in range(ext_cnt):
                 eb = f.read(ext_sz)
@@ -53,16 +55,16 @@ def unpack_super(src: str, out_dir: str) -> None:
                 num_sectors, target_type, target_data, _ = struct.unpack("<QIIQ", eb[:24])
                 extents.append((num_sectors, target_type, target_data))
 
-        if part_cnt > 0 and part_sz >= 20:
+        if 0 < part_cnt < 256 and part_sz >= 20:
             f.seek(meta_offset + h_size + part_off)
             for i in range(part_cnt):
                 pb = f.read(part_sz)
                 if len(pb) < 20:
                     break
                 name_idx, _, first_ext, num_ext, _ = struct.unpack("<iIIiI", pb[:20])
-                pname = get_name(name_idx)
                 if num_ext <= 0:
                     continue
+                pname = get_name(name_idx, i)
                 out_path = os.path.join(out_dir, f"{pname}.img")
                 with open(out_path, "wb") as out_f:
                     for e_idx in range(first_ext, min(first_ext + num_ext, len(extents))):
