@@ -105,10 +105,12 @@ jobs:
             rm -f "$img"
           done
 
+          rm -f INPUT_IMAGES/recovery.img
+
           echo "=== INPUT_IMAGES contents ==="
           ls -lh INPUT_IMAGES/ || true
 
-      - name: Convert filesystem images to EXT4 and keep boot/vbmeta intact
+      - name: Convert filesystem images to EXT4 and keep raw/boot/vbmeta intact
         run: |
           shopt -s nullglob
           imgs=(INPUT_IMAGES/*)
@@ -119,9 +121,17 @@ jobs:
             name=$(basename "$img")
             part_name="${name%.img}"
 
+            if [ "$name" = "recovery.img" ]; then
+              echo "Deleting recovery.img: $name"
+              rm -f "$img"
+              continue
+            fi
+
             case "$name" in
-              boot.img|recovery.img|vendor_boot.img|dtbo.img|vbmeta*.img|modem.bin|param.bin|up_param.bin)
-                echo "Copying raw/boot image as-is: $name"
+              boot.img|vendor_boot.img|dtbo.img|vbmeta*.img|modem.bin|param.bin|up_param.bin|\
+              preloader.img|scp-verified.img|spmfw-verified.img|sspm-verified.img|tee-verified.img|\
+              tzar.img|lk-verified.img|md1img.img|efuse.img|lp_part_*.img)
+                echo "Copying raw/firmware image as-is: $name"
                 cp "$img" "REPACKED_IMAGES/$name"
                 rm -f "$img"
                 continue
@@ -162,6 +172,7 @@ jobs:
             echo "Done: $ext4_img"
           done
 
+          rm -f REPACKED_IMAGES/recovery.img
           echo "=== REPACKED_IMAGES contents ==="
           ls -lh REPACKED_IMAGES/ || true
 
@@ -174,21 +185,22 @@ jobs:
             exit 0
           fi
 
-          SERVER=$(curl -s https://api.gofile.io/getServer | jq -r '.data.server // empty')
+          srv_raw=$(curl -s --max-time 20 https://api.gofile.io/getServer || true)
+          SERVER=$(printf '%s' "$srv_raw" | jq -r '.data.server // empty' 2>/dev/null || true)
           if [ -z "$SERVER" ]; then
-            echo "Failed to get Gofile server automatically; fallback to store1"
+            echo "Gofile getServer returned non-JSON or empty response; fallback to store1"
             SERVER="store1"
           fi
           echo "Using Gofile server: $SERVER"
 
           for f in "${files[@]}"; do
             echo "Uploading $(basename "$f") to Gofile..."
-            resp=$(curl -s -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile")
-            status=$(echo "$resp" | jq -r '.status // empty')
-            dl_page=$(echo "$resp" | jq -r '.data.downloadPage // empty')
+            resp=$(curl -s --max-time 120 -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile" || true)
+            status=$(printf '%s' "$resp" | jq -r '.status // empty' 2>/dev/null || true)
+            dl_page=$(printf '%s' "$resp" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)
             if [ "$status" = "ok" ] && [ -n "$dl_page" ]; then
               echo "Uploaded $(basename "$f") -> $dl_page"
             else
-              echo "Upload response for $(basename "$f"): $resp"
+              echo "Upload response for $(basename "$f"): $(printf '%s' "$resp" | head -c 300)"
             fi
           done
