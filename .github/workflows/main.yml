@@ -24,8 +24,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             pkg-config libssl-dev libudev-dev \
-            e2fsprogs f2fs-tools erofs-utils android-sdk-libsparse-utils \
-            unzip p7zip-full lz4 file util-linux curl jq python3
+            e2fsprogs f2fs-tools erofs-utils android-sdk-libsparse-utils android-tools-mkbootimg \
+            unzip p7zip-full lz4 file util-linux curl jq python3 git build-essential
+
+          if ! command -v lpunpack >/dev/null 2>&1; then
+            git clone --depth=1 https://github.com/unixbhaskar/lpunpack_and_lpmake.git /tmp/lp_src || true
+            if [ -d /tmp/lp_src ]; then
+              make -C /tmp/lp_src || true
+              find /tmp/lp_src -type f -executable -name "lpunpack" -exec cp {} /usr/local/bin/lpunpack \; || true
+              rm -rf /tmp/lp_src
+            fi
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,6 +75,8 @@ jobs:
             lz4 -d -f "$l" "${l%.lz4}" 2>/dev/null || true
             rm -f "$l"
           done
+
+          find /tmp/fw_extracted -type f -iname "*super*" -ls || true
 
           find /tmp/fw_extracted -type f \( -name "super.img" -o -name "super.img.ext4" \) | while read -r s; do
             raw_s="/tmp/fw_extracted/super_raw.img"
@@ -156,13 +167,13 @@ jobs:
 
             if [ -d "$src_dir" ] && [ "$(ls -A "$src_dir" 2>/dev/null)" ]; then
               data_bytes=$(du -sb "$src_dir" | awk '{print $1}')
-              target_bytes=$(( data_bytes * 130 / 100 + 33554432 ))
+              target_bytes=$(( data_bytes * 125 / 100 + 33554432 ))
               [ "$target_bytes" -lt 16777216 ] && target_bytes=16777216
               truncate -s "$target_bytes" "$ext4_img"
               mkfs.ext4 -F -L "$part_name" -d "$src_dir" "$ext4_img" >/dev/null
             else
               in_bytes=$(stat -c%s "$img")
-              [ "$in_bytes" -gt 536870912 ] && in_bytes=536870912
+              [ "$in_bytes" -gt 1073741824 ] && in_bytes=1073741824
               [ "$in_bytes" -lt 16777216 ] && in_bytes=16777216
               truncate -s "$in_bytes" "$ext4_img"
               mkfs.ext4 -F -L "$part_name" "$ext4_img" >/dev/null
@@ -195,7 +206,7 @@ jobs:
 
           for f in "${files[@]}"; do
             echo "Uploading $(basename "$f") to Gofile..."
-            resp=$(curl -s --max-time 120 -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile" || true)
+            resp=$(curl -s --max-time 180 -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile" || true)
             status=$(printf '%s' "$resp" | jq -r '.status // empty' 2>/dev/null || true)
             dl_page=$(printf '%s' "$resp" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)
             if [ "$status" = "ok" ] && [ -n "$dl_page" ]; then
